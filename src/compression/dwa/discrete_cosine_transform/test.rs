@@ -1,34 +1,11 @@
-// Test and bench support for the DWA DCT kernels, plus the opt-in SIMD tier
-// correctness tests.
+// Tests for the DWA DCT kernels.
 //
-// The helpers stay public because benches/dct.rs is a separate crate and
-// reaches them through the public API (hence the module is `simd-benches`-gated
-// as well as `test`-gated); the tier tests below pick them up via `test`.
-
-use super::{dct_forward_8x8_batch, dct_inverse_8x8_batch};
-
-// Only the in-crate tier tests use this, so it need not be `pub`.
-#[allow(unused)]
-fn assert_blocks_match(autovectorized: fn(&mut [f32; 64]), kernel: impl Fn(&mut [f32; 64])) {
-    // Compare via the crate's one definitive approximate-float helper rather
-    // than a bespoke tolerance loop.
-    use crate::image::validate_results::ValidateResult;
-
-    for mut expected in pseudo_random_blocks(64) {
-        let mut actual = expected;
-        autovectorized(&mut expected);
-        kernel(&mut actual);
-
-        expected.to_vec().assert_approx_equals_result(&actual.to_vec());
-    }
-}
+// RECKTEK FORK: there is one kernel on every target, so the tests that compared the AVX2 and SSE2 tiers with the plain one
+// are gone; what is left checks the kernel against files made by OpenEXR itself (which it must equal bit for bit) and against
+// a reference written one line at a time in the test, bit for bit.
 
 // Deterministic blocks in the ballpark of half-precision DCT coefficients
-// (xorshift64, no `rand` dependency. Shared by the correctness tests below
-// and by the forced-tier benchmark in benches/dct.rs.
-// Stays `pub` (unlike `assert_blocks_match`) only because the benchmark needs
-// it.
-#[allow(unused)]
+// (xorshift64, no `rand` dependency).
 pub fn pseudo_random_blocks(count: usize) -> Vec<[f32; 64]> {
     let mut state: u64 = 0x9e3779b97f4a7c15;
 
@@ -42,44 +19,11 @@ pub fn pseudo_random_blocks(count: usize) -> Vec<[f32; 64]> {
     (0..count).map(|_| std::array::from_fn(|_| next())).collect()
 }
 
-#[allow(unused)]
-fn dct_forward_8x8(data: &mut [f32; 64]) {
-    dct_forward_8x8_batch(std::iter::once(data));
-}
-
-#[allow(unused)]
-fn dct_inverse_8x8(data: &mut [f32; 64]) {
-    dct_inverse_8x8_batch(std::iter::once(data));
-}
-
-// AVX2 tier correctness tests. Opt-in via the `avx2-tests` feature and meant to
-// run under a CPU (or SDE emulator) exposing AVX2/FMA; runtime dispatch is left
-// intact, so `V3::try_new` decides availability.
-#[cfg(all(test, feature = "avx2-tests"))]
-mod avx2_tests {
+// Files made by OpenEXR with the lossy DWA compression, against the uncompressed files OpenEXR itself decoded them to.
+mod openexr_files {
     use std::path::Path;
 
-    use pulp::x86::V3;
-
-    use super::{
-        super::{dct_forward_8x8_autovectorized, dct_inverse_8x8_autovectorized, x86::avx2},
-        assert_blocks_match,
-    };
     use crate::{image::validate_results::ValidateResult, prelude::*};
-
-    #[test]
-    fn avx2_inverse_matches_autovectorized() {
-        assert_blocks_match(dct_inverse_8x8_autovectorized, |data| {
-            avx2::dct_inverse_8x8(expect_avx2(), data)
-        });
-    }
-
-    #[test]
-    fn avx2_forward_matches_autovectorized() {
-        assert_blocks_match(dct_forward_8x8_autovectorized, |data| {
-            avx2::dct_forward_8x8(expect_avx2(), data)
-        });
-    }
 
     #[test]
     fn dwa_three_standalone_lossy_dct_groups() {
@@ -96,8 +40,6 @@ mod avx2_tests {
     }
 
     fn check_against_real_openexr(exr_name: &str, ground_truth_name: &str) {
-        let _ = expect_avx2();
-
         let mut decoded = read_first_flat_layer_from_file(dir().join(exr_name))
             .expect("exrs failed to decode DWA fixture");
 
@@ -110,52 +52,103 @@ mod avx2_tests {
 
         ground_truth.assert_equals_result(&decoded);
     }
+}
 
-    fn expect_avx2() -> V3 {
-        V3::try_new().expect("AVX2 SIMD mode requested, but the AVX2/FMA tier is unavailable")
+// The kernel against a reference written one line at a time: every float of every block equal in bits.
+mod reference_tests {
+    use super::{super::dct_inverse_8x8_autovectorized, pseudo_random_blocks};
+
+    /// The inverse transform of one row or column, written with plain variables: the operations of OpenEXR's AVX code in its order.
+    fn reference_line(v: [f32; 8], rows: bool) -> [f32; 8] {
+        const A: f32 = 3.535536e-1;
+        const B: f32 = 4.903927e-1;
+        const C: f32 = 4.619398e-1;
+        const D: f32 = 4.157349e-1;
+        const E: f32 = 2.777855e-1;
+        const F: f32 = 1.913422e-1;
+        const G: f32 = 9.754573e-2;
+        let [i0, i1, i2, i3, i4, i5, i6, i7] = v;
+        if rows {
+            let even = [
+                ((i4 * A) + (i6 * F)) + ((i0 * A) + (i2 * C)),
+                ((i4 * -A) + (i6 * -C)) + ((i0 * A) + (i2 * F)),
+                ((i4 * -A) + (i6 * C)) + ((i0 * A) + (i2 * -F)),
+                ((i4 * A) + (i6 * -F)) + ((i0 * A) + (i2 * -C)),
+            ];
+            let odd = [
+                ((i5 * E) + (i7 * G)) + ((i1 * B) + (i3 * D)),
+                ((i5 * -B) + (i7 * -E)) + ((i1 * D) + (i3 * -G)),
+                ((i5 * G) + (i7 * D)) + ((i1 * E) + (i3 * -B)),
+                ((i5 * D) + (i7 * -B)) + ((i1 * G) + (i3 * -E)),
+            ];
+            [
+                even[0] + odd[0],
+                even[1] + odd[1],
+                even[2] + odd[2],
+                even[3] + odd[3],
+                even[3] - odd[3],
+                even[2] - odd[2],
+                even[1] - odd[1],
+                even[0] - odd[0],
+            ]
+        } else {
+            let beta = [
+                ((G * i7) + (E * i5)) + ((D * i3) + (B * i1)),
+                ((D * i1) - ((B * i5) + (G * i3))) - (E * i7),
+                (D * i7) + ((G * i5) + ((E * i1) - (B * i3))),
+                ((D * i5) + (G * i1)) - ((B * i7) + (E * i3)),
+            ];
+            let theta0 = (A * i4) + (A * i0);
+            let theta3 = (A * i0) - (A * i4);
+            let theta1 = (F * i6) + (C * i2);
+            let theta2 = (F * i2) - (C * i6);
+            let gamma = [theta1 + theta0, theta3 + theta2, theta3 - theta2, theta0 - theta1];
+            [
+                gamma[0] + beta[0],
+                gamma[1] + beta[1],
+                gamma[2] + beta[2],
+                gamma[3] + beta[3],
+                gamma[3] - beta[3],
+                gamma[2] - beta[2],
+                gamma[1] - beta[1],
+                gamma[0] - beta[0],
+            ]
+        }
+    }
+
+    fn reference_inverse(data: &mut [f32; 64]) {
+        for row in 0..8 {
+            let out = reference_line(std::array::from_fn(|k| data[row * 8 + k]), true);
+            data[row * 8..row * 8 + 8].copy_from_slice(&out);
+        }
+        for column in 0..8 {
+            let out = reference_line(std::array::from_fn(|k| data[column + k * 8]), false);
+            for (k, value) in out.iter().enumerate() {
+                data[column + k * 8] = *value;
+            }
+        }
+    }
+
+    /// The fork has one inverse kernel, so it must give exactly the floats of the reference on every block.
+    #[test]
+    fn inverse_kernel_equals_the_reference_bit_for_bit() {
+        let mut blocks = pseudo_random_blocks(4_000);
+        // blocks with values from -1 to 1 too, the range of the measurement that found the difference between upstream's kernels
+        for block in pseudo_random_blocks(4_000) {
+            blocks.push(block.map(|value| value / 1024.0));
+        }
+        for original in blocks {
+            let (mut kernel, mut reference) = (original, original);
+            dct_inverse_8x8_autovectorized(&mut kernel);
+            reference_inverse(&mut reference);
+            let kernel_bits: Vec<u32> = kernel.iter().map(|value| value.to_bits()).collect();
+            let reference_bits: Vec<u32> = reference.iter().map(|value| value.to_bits()).collect();
+            assert_eq!(kernel_bits, reference_bits);
+        }
     }
 }
 
-// SSE2 tier correctness tests. Opt-in via the `sse2-tests` feature. These force
-// the SSE2 fallback path, so they must run with AVX2 hidden (e.g. under an SDE
-// CPU without AVX2); `expect_sse2_without_avx2` asserts that.
-#[cfg(all(test, feature = "sse2-tests"))]
-mod sse2_tests {
-    use pulp::x86::{V1, V3};
-
-    use super::{
-        super::{dct_forward_8x8_autovectorized, dct_inverse_8x8_autovectorized, x86::sse2},
-        assert_blocks_match,
-    };
-
-    #[test]
-    fn assert_sse2_close_to_autovectorized_reference() {
-        assert_blocks_match(dct_inverse_8x8_autovectorized, |data| {
-            sse2::dct_inverse_8x8(expect_sse2_without_avx2(), data)
-        });
-    }
-
-    #[test]
-    fn assert_sse2_forward_close_to_autovectorized_reference() {
-        assert_blocks_match(dct_forward_8x8_autovectorized, |data| {
-            sse2::dct_forward_8x8(expect_sse2_without_avx2(), data)
-        });
-    }
-
-    fn expect_sse2() -> V1 {
-        V1::try_new().expect("SSE2 SIMD mode requested, but the SSE2 tier is unavailable")
-    }
-
-    fn expect_sse2_without_avx2() -> V1 {
-        assert!(V3::try_new().is_none(), "SSE2 dispatch fallback test must run with AVX2 hidden");
-        expect_sse2()
-    }
-}
-
-// Always-on (not SIMD-tier-gated) roundtrip tests: forward DCT followed by
-// inverse DCT must recover the original block. Runs whatever tier the runtime
-// dispatch selects on the host CPU.
-#[cfg(test)]
+// Always-on roundtrip tests: forward DCT followed by inverse DCT must recover the original block.
 mod roundtrip_tests {
     use super::{
         super::{
@@ -174,12 +167,9 @@ mod roundtrip_tests {
         blocks
     }
 
-    /// The scalar reference forward and inverse kernels compose to an
-    /// approximate identity (the forward is a normalized DCT-II, the inverse is
-    /// OpenEXR's scalar IDCT with a truncated PI — which is what the codec
-    /// depends on).
+    /// The forward and inverse kernels compose to an approximate identity.
     #[test]
-    fn autovectorized_forward_inverse_is_identity() {
+    fn forward_inverse_is_identity() {
         for original in sample_blocks() {
             let mut block = original;
             dct_forward_8x8_autovectorized(&mut block);
@@ -188,8 +178,7 @@ mod roundtrip_tests {
         }
     }
 
-    /// Same identity through the batch dispatch entry points (SIMD or scalar,
-    /// depending on the host CPU).
+    /// Same identity through the batch entry points.
     #[test]
     fn batch_forward_inverse_is_identity() {
         let originals = sample_blocks();
