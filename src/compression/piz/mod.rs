@@ -37,7 +37,10 @@ pub fn decompress(
     pedantic: bool,
 ) -> Result<ByteVec> {
     let expected_u16_count = expected_byte_size / 2;
-    debug_assert_eq!(expected_byte_size, rectangle.size.area() * channels.bytes_per_pixel);
+    debug_assert_eq!(
+        expected_byte_size,
+        channels.block_byte_size(rectangle.position.y().max(0) as usize, rectangle.size)
+    );
     debug_assert!(!channels.list.is_empty());
 
     if compressed_le.is_empty() {
