@@ -290,7 +290,9 @@ impl Compression {
             assert!(self.supports_deep_data());
         }
 
-        let expected_byte_size = pixel_section.size.area() * header.channels.bytes_per_pixel; // FIXME this needs to account for subsampling anywhere
+        let expected_byte_size = header
+            .channels
+            .block_byte_size(pixel_section.position.y().max(0) as usize, pixel_section.size);
 
         // note: always true where self == Uncompressed
         if compressed_le.len() == expected_byte_size {

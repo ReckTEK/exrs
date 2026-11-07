@@ -1194,18 +1194,25 @@ impl ChannelDescription {
             return Err(Error::invalid("channel sampling factor not dividing data window size"));
         }
 
-        if self.sampling != Vec2(1, 1) {
-            // TODO this must only be implemented in the crate::image module and
-            // child modules,      should not be too difficult
-
-            return Err(Error::unsupported("channel subsampling not supported yet"));
-        }
-
         Ok(())
     }
 }
 
 impl ChannelList {
+    /// The bytes of the samples a block of `size` pixels whose top row is the layer row `top` holds,
+    /// when each channel keeps only the rows and columns its sampling allows.
+    pub fn block_byte_size(&self, top: usize, size: Vec2<usize>) -> usize {
+        self.list
+            .iter()
+            .map(|channel| {
+                let (x_sampling, y_sampling) = (channel.sampling.0.max(1), channel.sampling.1.max(1));
+                // the rows in top..top + height that are a multiple of the sampling
+                let rows = (top + size.1).div_ceil(y_sampling) - top.div_ceil(y_sampling);
+                rows * size.0.div_ceil(x_sampling) * channel.sample_type.bytes_per_sample()
+            })
+            .sum()
+    }
+
     /// Number of bytes this would consume in an exr file.
     pub fn byte_size(&self) -> usize {
         self.list.iter().map(ChannelDescription::byte_size).sum::<usize>()
