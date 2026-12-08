@@ -1,202 +1,196 @@
-// Discrete cosine transform (forward and inverse) for DWA. The inverse is
-// ported from OpenEXRCore's internal_dwa_simd.h. Both transforms use fixed-size
-// loops that LLVM can autovectorize. Batch entry points select AVX2 at runtime
-// on x86; other CPUs use the compile-time target (including SSE2 and NEON).
+// Discrete cosine transform (forward and inverse) for DWA, ported from
+// OpenEXRCore's internal_dwa_simd.h (its AVX version, "dctInverse8x8_avx_0").
+//
+// RECKTEK FORK: upstream picks an AVX2, an SSE2 or a plain kernel at run time
+// from the processor, and the three do not give the same floats (they use
+// other constants and sums in another order), so a lossy file decoded to
+// different pixels on different processors. This fork has one kernel on
+// every target: the operations of the AVX2 kernel (which gives the pixels of
+// the files OpenEXR itself writes and reads, see the tests) as plain Rust,
+// every multiplication, addition and subtraction on its own, in the order the
+// AVX2 code does them, with no fused multiply-add. The compiler may put them
+// in vector registers (it does), but it never fuses or reorders float
+// operations, so the result is the same on every target, always. The
+// constants are fixed numbers and the cosines of the forward table come from
+// the `libm` crate, not from the platform's maths.
 
-// public only for benchmarking (benches/dct.rs reaches
-// `test::pseudo_random_blocks`)
-#[cfg(any(test, feature = "dct-benches"))]
-#[doc(hidden)]
+#[cfg(test)]
 pub mod test;
 
-// Autovectorized inverse: OpenEXRs "dctInverse8x8_scalar", including its
-// truncated PI constant and summation order. Written as straightforward
-// fixed-size loops that LLVM can autovectorize without explicit SIMD.
-// public only for benchmarking (the in-crate batch functions and tests also
-// reach it directly)
-#[doc(hidden)]
+/// Eight values at once: one per line (row or column) of the block.
+type Lanes = [f32; 8];
+
 #[inline(always)]
+fn mul(a: Lanes, b: f32) -> Lanes {
+    std::array::from_fn(|i| a[i] * b)
+}
+
+#[inline(always)]
+fn add(a: Lanes, b: Lanes) -> Lanes {
+    std::array::from_fn(|i| a[i] + b[i])
+}
+
+#[inline(always)]
+fn sub(a: Lanes, b: Lanes) -> Lanes {
+    std::array::from_fn(|i| a[i] - b[i])
+}
+
+// OpenEXRs hardcoded AVX basis constants ("sAvxCoef").
+const A: f32 = 3.535536e-1;
+const B: f32 = 4.903927e-1;
+const C: f32 = 4.619398e-1;
+const D: f32 = 4.157349e-1;
+const E: f32 = 2.777855e-1;
+const F: f32 = 1.913422e-1;
+const G: f32 = 9.754573e-2;
+
+// OpenEXRs "IDCT_AVX_MMULT_ROWS" + "EO_TO_ROW_HALVES": `input[k]` holds the value k of each of eight rows.
+#[inline(always)]
+fn row_pass(input: [Lanes; 8]) -> [Lanes; 8] {
+    let (in0, in2, in4, in6) = (input[0], input[2], input[4], input[6]);
+    let (in1, in3, in5, in7) = (input[1], input[3], input[5], input[7]);
+
+    // A negated constant gives the negated product, so "x * -A" is "-(x * A)" exactly.
+    let even0 = add(add(mul(in4, A), mul(in6, F)), add(mul(in0, A), mul(in2, C)));
+    let even1 = add(add(mul(in4, -A), mul(in6, -C)), add(mul(in0, A), mul(in2, F)));
+    let even2 = add(add(mul(in4, -A), mul(in6, C)), add(mul(in0, A), mul(in2, -F)));
+    let even3 = add(add(mul(in4, A), mul(in6, -F)), add(mul(in0, A), mul(in2, -C)));
+
+    let odd0 = add(add(mul(in5, E), mul(in7, G)), add(mul(in1, B), mul(in3, D)));
+    let odd1 = add(add(mul(in5, -B), mul(in7, -E)), add(mul(in1, D), mul(in3, -G)));
+    let odd2 = add(add(mul(in5, G), mul(in7, D)), add(mul(in1, E), mul(in3, -B)));
+    let odd3 = add(add(mul(in5, D), mul(in7, -B)), add(mul(in1, G), mul(in3, -E)));
+
+    [
+        add(even0, odd0),
+        add(even1, odd1),
+        add(even2, odd2),
+        add(even3, odd3),
+        sub(even3, odd3),
+        sub(even2, odd2),
+        sub(even1, odd1),
+        sub(even0, odd0),
+    ]
+}
+
+// The column transform from the back half of "dctInverse8x8_avx_0": `input[k]` holds the row k of the block.
+#[inline(always)]
+fn column_pass(input: [Lanes; 8]) -> [Lanes; 8] {
+    let (in0, in1, in2, in3, in4, in5, in6, in7) =
+        (input[0], input[1], input[2], input[3], input[4], input[5], input[6], input[7]);
+
+    let beta0 = add(add(mul(in7, G), mul(in5, E)), add(mul(in3, D), mul(in1, B)));
+    let beta1 = sub(sub(mul(in1, D), add(mul(in5, B), mul(in3, G))), mul(in7, E));
+    let beta2 = add(mul(in7, D), add(mul(in5, G), sub(mul(in1, E), mul(in3, B))));
+    let beta3 = sub(add(mul(in5, D), mul(in1, G)), add(mul(in7, B), mul(in3, E)));
+
+    let theta0 = add(mul(in4, A), mul(in0, A));
+    let theta3 = sub(mul(in0, A), mul(in4, A));
+
+    let theta1 = add(mul(in6, F), mul(in2, C));
+    let gamma0 = add(theta1, theta0);
+    let gamma3 = sub(theta0, theta1);
+
+    let theta2 = sub(mul(in2, F), mul(in6, C));
+    let gamma1 = add(theta3, theta2);
+    let gamma2 = sub(theta3, theta2);
+
+    [
+        add(gamma0, beta0),
+        add(gamma1, beta1),
+        add(gamma2, beta2),
+        add(gamma3, beta3),
+        sub(gamma3, beta3),
+        sub(gamma2, beta2),
+        sub(gamma1, beta1),
+        sub(gamma0, beta0),
+    ]
+}
+
+/// The inverse DCT of one 8 by 8 block (row by row, then column by column), the one kernel of the fork.
+#[doc(hidden)]
 pub fn dct_inverse_8x8_autovectorized(data: &mut [f32; 64]) {
-    const PI: f32 = 3.14159;
-
-    let a = 0.5 * (PI / 4.0).cos();
-    let b = 0.5 * (PI / 16.0).cos();
-    let c = 0.5 * (PI / 8.0).cos();
-    let d = 0.5 * ((3.0 * PI) / 16.0).cos();
-    let e = 0.5 * ((5.0 * PI) / 16.0).cos();
-    let f = 0.5 * ((3.0 * PI) / 8.0).cos();
-    let g = 0.5 * ((7.0 * PI) / 16.0).cos();
-
-    let mut alpha = [0f32; 4];
-    let mut beta = [0f32; 4];
-    let mut theta = [0f32; 4];
-    let mut gamma = [0f32; 4];
-
-    // First pass; row wise
-    for row in 0..8 {
-        let base = row * 8;
-        let row_ptr = &mut data[base..base + 8];
-
-        alpha[0] = c * row_ptr[2];
-        alpha[1] = f * row_ptr[2];
-        alpha[2] = c * row_ptr[6];
-        alpha[3] = f * row_ptr[6];
-
-        beta[0] = b * row_ptr[1] + d * row_ptr[3] + e * row_ptr[5] + g * row_ptr[7];
-        beta[1] = d * row_ptr[1] - g * row_ptr[3] - b * row_ptr[5] - e * row_ptr[7];
-        beta[2] = e * row_ptr[1] - b * row_ptr[3] + g * row_ptr[5] + d * row_ptr[7];
-        beta[3] = g * row_ptr[1] - e * row_ptr[3] + d * row_ptr[5] - b * row_ptr[7];
-
-        theta[0] = a * (row_ptr[0] + row_ptr[4]);
-        theta[3] = a * (row_ptr[0] - row_ptr[4]);
-
-        theta[1] = alpha[0] + alpha[3];
-        theta[2] = alpha[1] - alpha[2];
-
-        gamma[0] = theta[0] + theta[1];
-        gamma[1] = theta[3] + theta[2];
-        gamma[2] = theta[3] - theta[2];
-        gamma[3] = theta[0] - theta[1];
-
-        row_ptr[0] = gamma[0] + beta[0];
-        row_ptr[1] = gamma[1] + beta[1];
-        row_ptr[2] = gamma[2] + beta[2];
-        row_ptr[3] = gamma[3] + beta[3];
-
-        row_ptr[4] = gamma[3] - beta[3];
-        row_ptr[5] = gamma[2] - beta[2];
-        row_ptr[6] = gamma[1] - beta[1];
-        row_ptr[7] = gamma[0] - beta[0];
+    // Row pass: lane i = row i (a strided read, data is row-major).
+    let columns: [Lanes; 8] = std::array::from_fn(|k| std::array::from_fn(|row| data[row * 8 + k]));
+    let rows_out = row_pass(columns);
+    for (column, result) in rows_out.iter().enumerate() {
+        for (row, value) in result.iter().enumerate() {
+            data[row * 8 + column] = *value;
+        }
     }
 
-    // Second pass; column wise
-    for column in 0..8 {
-        alpha[0] = c * data[16 + column];
-        alpha[1] = f * data[16 + column];
-        alpha[2] = c * data[48 + column];
-        alpha[3] = f * data[48 + column];
-
-        beta[0] = b * data[8 + column]
-            + d * data[24 + column]
-            + e * data[40 + column]
-            + g * data[56 + column];
-
-        beta[1] = d * data[8 + column]
-            - g * data[24 + column]
-            - b * data[40 + column]
-            - e * data[56 + column];
-
-        beta[2] = e * data[8 + column] - b * data[24 + column]
-            + g * data[40 + column]
-            + d * data[56 + column];
-
-        beta[3] = g * data[8 + column] - e * data[24 + column] + d * data[40 + column]
-            - b * data[56 + column];
-
-        theta[0] = a * (data[column] + data[32 + column]);
-        theta[3] = a * (data[column] - data[32 + column]);
-
-        theta[1] = alpha[0] + alpha[3];
-        theta[2] = alpha[1] - alpha[2];
-
-        gamma[0] = theta[0] + theta[1];
-        gamma[1] = theta[3] + theta[2];
-        gamma[2] = theta[3] - theta[2];
-        gamma[3] = theta[0] - theta[1];
-
-        data[column] = gamma[0] + beta[0];
-        data[8 + column] = gamma[1] + beta[1];
-        data[16 + column] = gamma[2] + beta[2];
-        data[24 + column] = gamma[3] + beta[3];
-
-        data[32 + column] = gamma[3] - beta[3];
-        data[40 + column] = gamma[2] - beta[2];
-        data[48 + column] = gamma[1] - beta[1];
-        data[56 + column] = gamma[0] - beta[0];
+    // Column pass: lane i = column i, each row already contiguous.
+    let rows: [Lanes; 8] = std::array::from_fn(|row| std::array::from_fn(|column| data[row * 8 + column]));
+    let columns_out = column_pass(rows);
+    for (row, result) in columns_out.iter().enumerate() {
+        data[row * 8..row * 8 + 8].copy_from_slice(result);
     }
 }
 
-// Normalized DCT-II basis, indexed by [input][output]. Precomputed in f32 as:
-//   scale * (((2 * input + 1) as f32 * output as f32 * PI) / 16.0).cos()
-// where PI = 3.14159 and scale = 0.5 * (output == 0 ? 0.70710677 : 1.0).
-// Preserve the original truncated PI and f32 rounding: using symmetry or a
-// more precise PI here would change the encoder's coefficients.
-#[rustfmt::skip]
-const FORWARD_BASIS: [[f32; 8]; 8] = [
-    [0.35355338, 0.49039266, 0.46193984, 0.41573495, 0.35355362, 0.27778545, 0.19134216, 0.097545706],
-    [0.35355338, 0.41573495, 0.19134216, -0.09754446, -0.35355273, -0.49039242, -0.46194032, -0.2777866],
-    [0.35355338, 0.27778545, -0.19134098, -0.49039242, -0.35355452, 0.097543105, 0.46193886, 0.4157363],
-    [0.35355338, 0.097545706, -0.46193933, -0.2777866, 0.35355183, 0.4157363, -0.19133842, -0.49039343],
-    [0.35355338, -0.09754446, -0.46194032, 0.27778342, 0.3535554, -0.41573277, -0.19134545, 0.4903917],
-    [0.35355338, -0.27778438, -0.19134332, 0.49039316, -0.3535509, -0.09754932, 0.46194187, -0.41573134],
-    [0.35355338, -0.41573423, 0.19133982, 0.097548075, -0.3535563, 0.49039367, -0.4619375, 0.27777922],
-    [0.35355338, -0.49039242, 0.46193886, -0.41573277, 0.35355002, -0.27778026, 0.1913349, -0.09753735],
-];
+/// The cosines the forward DCT multiplies by: `table[input][output]` is the scale of the output (half, and half of one over the root
+/// of two for the first) times the cosine of `(2 * input + 1) * output * PI / 16` (with the truncated PI), made once with `libm`.
+fn forward_basis() -> &'static [[f32; 8]; 8] {
+    static TABLE: std::sync::OnceLock<[[f32; 8]; 8]> = std::sync::OnceLock::new();
 
-/// Autovectorized forward DCT for DWA 8x8 blocks. Apply the fixed 1D basis
-/// along rows and then columns.
-// public only for benchmarking (the in-crate batch functions and tests also reach it)
-#[doc(hidden)]
-#[inline(always)]
-pub fn dct_forward_8x8_autovectorized(data: &mut [f32; 64]) {
-    // Keep each 1D accumulator local so LLVM can vectorize its eight outputs.
-    // Transpose the intermediate block so both passes read contiguous input.
-    let mut rows = [[0.0f32; 8]; 8];
-    for y in 0..8 {
-        let mut out = [0.0f32; 8];
-        for x in 0..8 {
-            for u in 0..8 {
-                out[u] += data[y * 8 + x] * FORWARD_BASIS[x][u];
+    TABLE.get_or_init(|| {
+        const PI: f32 = 3.14159;
+        const INV_SQRT_2: f32 = 0.70710677;
+
+        let mut table = [[0.0f32; 8]; 8];
+        for (input, row) in table.iter_mut().enumerate() {
+            for (output, slot) in row.iter_mut().enumerate() {
+                let scale = if output == 0 { 0.5 * INV_SQRT_2 } else { 0.5 };
+                *slot = scale * libm::cosf(((2 * input + 1) as f32 * output as f32 * PI) / 16.0);
             }
         }
-        for u in 0..8 {
-            rows[u][y] = out[u];
+        table
+    })
+}
+
+/// One line of the forward transform: each output is the sum, in the order of the inputs, of the input times its entry of the table.
+#[inline(always)]
+fn forward_line(basis: &[[f32; 8]; 8], input: [f32; 8]) -> [f32; 8] {
+    let mut out = [0.0f32; 8];
+    for (index, value) in input.iter().enumerate() {
+        for (slot, term) in out.iter_mut().zip(&basis[index]) {
+            *slot += *value * *term;
         }
     }
+    out
+}
 
-    for u in 0..8 {
-        let mut out = [0.0f32; 8];
-        for y in 0..8 {
-            for v in 0..8 {
-                out[v] += rows[u][y] * FORWARD_BASIS[y][v];
-            }
-        }
-        for v in 0..8 {
-            data[v * 8 + u] = out[v];
+/// The forward DCT of one 8 by 8 block (row by row, then column by column).
+#[doc(hidden)]
+pub fn dct_forward_8x8_autovectorized(data: &mut [f32; 64]) {
+    let basis = forward_basis();
+    for row in 0..8 {
+        let base = row * 8;
+        let out = forward_line(basis, std::array::from_fn(|k| data[base + k]));
+        data[base..base + 8].copy_from_slice(&out);
+    }
+    for column in 0..8 {
+        let out = forward_line(basis, std::array::from_fn(|k| data[column + k * 8]));
+        for (k, value) in out.iter().enumerate() {
+            data[column + k * 8] = *value;
         }
     }
 }
 
 /// Forward DCT on many 8x8 blocks.
-// Dispatch once per batch, inlining the per-block transform into each target
-// version so LLVM can vectorize it using that target's features.
-// Public only for benchmarking.
-#[doc(hidden)]
-#[cfg_attr(
-    any(target_arch = "x86", target_arch = "x86_64"),
-    multiversion::multiversion(targets("x86_64+avx2", "x86+avx2"))
-)]
-pub fn dct_forward_8x8_batch<'a>(blocks: impl Iterator<Item = &'a mut [f32; 64]>) {
+pub(crate) fn dct_forward_8x8_batch<'a>(blocks: impl Iterator<Item = &'a mut [f32; 64]>) {
     for data in blocks {
         dct_forward_8x8_autovectorized(data);
     }
 }
 
 /// Inverse DCT on many 8x8 blocks.
-// Public only for benchmarking.
-#[doc(hidden)]
-#[cfg_attr(
-    any(target_arch = "x86", target_arch = "x86_64"),
-    multiversion::multiversion(targets("x86_64+avx2", "x86+avx2"))
-)]
-pub fn dct_inverse_8x8_batch<'a>(blocks: impl Iterator<Item = &'a mut [f32; 64]>) {
+pub(crate) fn dct_inverse_8x8_batch<'a>(blocks: impl Iterator<Item = &'a mut [f32; 64]>) {
     for data in blocks {
         dct_inverse_8x8_autovectorized(data);
     }
 }
 
 /// Optimized path when only DC is non-zero.
-#[inline(always)]
 pub(crate) fn dct_inverse_8x8_dc_only(data: &mut [f32; 64]) {
     let val = data[0] * 0.3535536f32 * 0.3535536f32;
     for v in data.iter_mut() {

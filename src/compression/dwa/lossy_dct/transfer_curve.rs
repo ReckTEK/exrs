@@ -37,9 +37,9 @@ fn dwa_convert_to_nonlinear(x: f16) -> f16 {
     let value = value.abs();
 
     let nonlinear = if value <= 1.0 {
-        value.powf(1.0 / 2.2)
+        libm::powf(value, 1.0 / 2.2)
     } else {
-        1.0 + value.ln() / 9.02501329156_f32.ln()
+        1.0 + libm::logf(value) / libm::logf(9.02501329156_f32)
     };
 
     f16::from_f32(sign * nonlinear)
@@ -75,10 +75,10 @@ fn dwa_convert_to_linear(x: f16) -> f16 {
     let value = value.abs();
 
     let linear = if value <= 1.0 {
-        value.powf(2.2)
+        libm::powf(value, 2.2)
     } else {
         // exp(2.2) ^ (value - 1) == exp(2.2 * (value - 1))
-        (9.02501329156_f32).powf(value - 1.0)
+        libm::powf(9.02501329156_f32, value - 1.0)
     };
 
     f16::from_f32(sign * linear)

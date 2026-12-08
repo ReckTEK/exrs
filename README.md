@@ -351,42 +351,9 @@ and `rustup target add powerpc-unknown-linux-gnu`.
  
 To benchmark the library, simply run `cargo bench`.
 
-#### SIMD tests (Intel SDE)
+#### The DWA transform (ReckTEK fork)
 
-Some functions select AVX2 versions of themselves where available, and use SSE2 otherwise.
-
-Because most machines only expose their native tier, we run these tests under
-[Intel SDE](https://www.intel.com/content/www/us/en/developer/articles/tool/software-development-emulator.html)
-(Software Development Emulator), which emulates a chosen microarchitecture.
-This lets us test both AVX2 and SSE2 codepaths.
-
-There is currently no handwritten code for any of these architectures,
-so this is included out of an abundance of caution.
-
-To reproduce it locally:
-
-1. **Install Intel SDE.** Download it from the link above and put the `sde64`
-   binary on your `PATH` (or note its full path). SDE runs on x86-64 Linux,
-   macOS, and Windows.
-
-2. **Build the library test binary without running it,** then locate the executable:
-
-   ```bash
-   cargo test --lib --no-run
-   ```
-
-   Cargo prints the path to the compiled unit-test binary (under
-   `target/debug/deps/exr-<hash>`). The same binary serves both tiers:
-   SDE only changes which CPU features the runtime dispatch sees.
-
-3. **Run that binary under SDE,** selecting a chip that exposes the target tier
-   and filtering to the DCT tests:
-
-   ```bash
-   # AVX2 — Haswell is the first microarchitecture with AVX2 + FMA
-   sde64 -hsw -- target/debug/deps/exr-<hash> --nocapture compression::dwa::discrete_cosine_transform::
-
-   # SSE2 — Merom is the lowest 64-bit chip SDE models: it has SSE2 but no AVX,
-   #        so the runtime dispatch falls back to SSE2
-   sde64 -mrm -- target/debug/deps/exr-<hash> --nocapture compression::dwa::discrete_cosine_transform::
-   ```
+This fork has one kernel for the DWA inverse and forward DCT on every processor and platform (the operations of OpenEXR's AVX
+kernel as plain Rust, no fused multiply-add, no run-time choice), so a lossy file decodes to the same floats everywhere. Upstream
+dispatches between AVX2 and baseline kernels at run time with platform `f32::cos`. See the top of
+`src/compression/dwa/discrete_cosine_transform/mod.rs`. The tests check it against files OpenEXR wrote and read.

@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 
+## [1.74.3-recktek]
+### Changed (ReckTEK fork)
+- The lossy DWAA and DWAB transform has one kernel on every target: the operations of OpenEXR's AVX kernel as plain Rust (no fused multiply-add), in place of upstream's `multiversion` AVX2/SSE2 runtime dispatch. The `multiversion` dependency, the `dct-benches` feature and the `dct` benchmark are gone.
+- The cosines of the forward table, and the power and logarithm of the transfer curve, come from the `libm` crate, not from the platform.
+- The `rayon` feature is no longer on by default, so the crate starts no threads unless a program asks.
+- `Cargo.lock` is committed.
+
+
 ## [1.74.3] - 2026-11-09
 ### Changed
 - Use compiler autovectorization for DWA transforms, replacing handwritten SIMD kernels with batch-level AVX2 runtime dispatch via `multiversion`.
